@@ -1,0 +1,163 @@
+---
+title: "Aprendizado de Máquina na Epidemiologia: Previsão de Atividade do Vírus do Nilo Ocidental"
+subtitle: "Análise exploratória, limiares de decisão, comparação de modelos e limites interpretativos"
+author: "Janaína Nascimento Feitoza"
+format: html
+editor: visual
+lang: pt
+---
+
+## 1. Pergunta de pesquisa e contexto epidemiológico
+
+Dados recentes de vigilância epidemiológica ajudam a prever se um estado notificará atividade do vírus do Nilo Ocidental nas próximas quatro semanas?
+
+Neste projeto, trabalhamos com o conjunto `wnv_state_week.csv` (10.239 observações estado-semana de 2022 a 2025, cobrindo 51 unidades/estados e semanas MMWR 1 a 53), onde o desfecho `activity_next_4w` indica se houve pelo menos um caso notificado nas quatro semanas seguintes (`future_cases_4 > 0`).
+
+> **Nota epidemiológica:** este projeto tem caráter analítico e didático. Associações preditivas não representam relações causais, contagens reportadas refletem vigilância e notificação, e o modelo não inclui variáveis climáticas, entomológicas, populacionais ou de intervenções.
+
+## 2. Preparação do ambiente e pipeline introdutório em R
+
+```{r setup-e-arvore}
+#| message: false
+#| warning: false
+
+dir.create("figuras", showWarnings = FALSE, recursive = TRUE)
+dir.create("resultados", showWarnings = FALSE, recursive = TRUE)
+
+pacotes_necessarios <- c("rpart", "rpart.plot")
+pacotes_faltantes <- pacotes_necessarios[
+  !vapply(pacotes_necessarios, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(pacotes_faltantes) > 0) {
+  stop("Pacotes ausentes: ", paste(pacotes_faltantes, collapse = ", "))
+}
+
+library(rpart)
+library(rpart.plot)
+
+caminho_dados <- if (file.exists("C:/Users/Cliente/Downloads/wnv_state_week.csv")) {
+  "C:/Users/Cliente/Downloads/wnv_state_week.csv"
+} else {
+  "wnv_state_week.csv"
+}
+
+dados_wnv <- read.csv(caminho_dados, stringsAsFactors = FALSE)
+
+# Recorte das semanas de maior atividade (18 a 44) para o exercício introdutório
+wnv_aula <- subset(
+  dados_wnv,
+  week >= 18 & week <= 44,
+  select = c(state, region, year, week, cases_last4, active_weeks_last8, activity_next_4w)
+)
+
+names(wnv_aula) <- c(
+  "estado", "regiao", "ano", "semana",
+  "casos_ultimas_4sem", "semanas_ativas_8sem", "desfecho"
+)
+
+wnv_aula <- wnv_aula[complete.cases(wnv_aula), ]
+wnv_aula$regiao <- factor(wnv_aula$regiao)
+wnv_aula$desfecho <- factor(
+  ifelse(wnv_aula$desfecho == "yes", "sim", "nao"),
+  levels = c("nao", "sim")
+)
+
+treino <- subset(wnv_aula, ano <= 2024)
+teste  <- subset(wnv_aula, ano == 2025)
+
+treino$regiao <- factor(treino$regiao, levels = levels(wnv_aula$regiao))
+teste$regiao  <- factor(teste$regiao, levels = levels(wnv_aula$regiao))
+
+arvore <- rpart(
+  desfecho ~ semana + casos_ultimas_4sem + semanas_ativas_8sem + regiao,
+  data = treino,
+  method = "class",
+  control = rpart.control(maxdepth = 3, minsplit = 30, cp = 0.005)
+)
+
+rpart.plot(
+  arvore,
+  type = 2,
+  extra = 104,
+  fallen.leaves = TRUE,
+  box.palette = "Purples",
+  main = "Árvore de Decisão — Atividade nas Próximas 4 Semanas"
+)
+```
+
+## 3. Avaliação de limiares de probabilidade no teste de 2025
+
+```{r limiares}
+matriz_prob <- predict(arvore, newdata = teste, type = "prob")
+prob_sim <- if ("sim" %in% colnames(matriz_prob)) matriz_prob[, "sim"] else rep(0, nrow(teste))
+
+limiares <- seq(0.10, 0.90, by = 0.10)
+obs_fator <- factor(teste$desfecho, levels = c("nao", "sim"))
+
+tab_limiares <- do.call(
+  rbind,
+  lapply(limiares, function(lim) {
+    pred_fator <- factor(ifelse(prob_sim >= lim, "sim", "nao"), levels = c("nao", "sim"))
+    mc <- table(Observado = obs_fator, Previsto = pred_fator)
+
+    vp <- mc["sim", "sim"]
+    vn <- mc["nao", "nao"]
+    fp <- mc["nao", "sim"]
+    fn <- mc["sim", "nao"]
+    n_tot <- sum(mc)
+
+    data.frame(
+      limiar = lim,
+      vp = vp,
+      fp = fp,
+      vn = vn,
+      fn = fn,
+      acuracia = if (n_tot > 0) (vp + vn) / n_tot else NA_real_,
+      sensibilidade = if ((vp + fn) > 0) vp / (vp + fn) else NA_real_,
+      especificidade = if ((vn + fp) > 0) vn / (vn + fp) else NA_real_,
+      ppv = if ((vp + fp) > 0) vp / (vp + fp) else NA_real_
+    )
+  })
+)
+
+knitr::kable(round(tab_limiares, 3))
+
+plot(
+  tab_limiares$limiar,
+  tab_limiares$sensibilidade,
+  type = "b",
+  pch = 19,
+  lty = 1,
+  col = "#6A3D9A",
+  ylim = c(0, 1),
+  main = "Sensibilidade e Especificidade por Limiar (2025 — Semanas 18 a 44)",
+  xlab = "Limiar de probabilidade",
+  ylab = "Valor da métrica"
+)
+lines(
+  tab_limiares$limiar,
+  tab_limiares$especificidade,
+  type = "b",
+  pch = 17,
+  lty = 2,
+  col = "#4D4D4D"
+)
+grid(nx = NA, ny = 10, lty = "dotted", col = "#E0E0E0")
+legend(
+  "bottomleft",
+  legend = c("Sensibilidade", "Especificidade"),
+  col = c("#6A3D9A", "#4D4D4D"),
+  pch = c(19, 17),
+  lty = c(1, 2),
+  bty = "n"
+)
+```
+
+## 4. Próximas etapas: engenharia de atributos e novos modelos
+
+* **Novas variáveis temporais e espaciais:** taxa de crescimento recente de casos (`cases_last4` vs. `cases_last8`), tendência nas últimas semanas e histórico regional/estadual acumulado.
+* **Modelos adicionais em R:** testar `glm` binomial regularizado (`glmnet`), *Gradient Boosting* (`xgboost` ou `lightgbm` via `mlr3`) e comparar métricas voltadas a classes desbalanceadas, como **PR-AUC (área sob a curva Precisão-Recall)** e **PPV em níveis fixos de sensibilidade**.
+
+---
+
+## 
